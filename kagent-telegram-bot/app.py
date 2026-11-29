@@ -44,6 +44,10 @@ Two flows share this process:
    Telegram HTML converted from their Markdown (plain text if Telegram rejects it). Replying to a bot
    message asks the agent that wrote it (by its emoji; anything else goes to the SRE agent) and quotes
    the replied-to message so the agent knows what "this" is.
+8. GPU switch (optional, needs GPU_PORTAL_URL): /gpu shows what runs on the B60 and a button per
+   gpu-portal catalog entry. A press calls the portal's POST /api/switch over its in-cluster Service
+   (no model involved) and the message follows the switch until it is ready or failed. Switching away
+   from a Games entry asks for a second press, because a running game is killed without saving.
 
 Configuration is by environment variables; the bot token is never logged.
 """
@@ -103,6 +107,12 @@ MOVIE_AGENT = os.environ.get("MOVIE_AGENT", "movie-curator")
 FINANCE_AGENT = os.environ.get("FINANCE_AGENT", "")
 # Empty disables /home (Home Assistant agent). Like /money: a direct question, no digest buttons.
 HOME_AGENT = os.environ.get("HOME_AGENT", "")
+# Empty disables /gpu. In-cluster gpu-portal Service; the portal checks Origin against Host, so the bot
+# sends Origin set to this URL. Only its NetworkPolicy and this chat's allow-list guard the switch.
+GPU_PORTAL_URL = os.environ.get("GPU_PORTAL_URL", "").rstrip("/")
+GPU_WATCH_SECONDS = int(os.environ.get("GPU_WATCH_SECONDS", "900"))
+GPU_POLL_SECONDS = int(os.environ.get("GPU_POLL_SECONDS", "15"))
+GPU_ID_RE = re.compile(r"^[a-z0-9-]{1,40}$")
 DIGEST_ACTIONS = {"l": ("like", "👍"), "d": ("dislike", "👎"), "w": ("want", "⬇")}
 # Qobuz store whose search the title button opens, as in https://www.qobuz.com/ch-fr/search/tracks/...
 # Empty keeps the title button as a plain label.
@@ -340,6 +350,37 @@ class GitHubApp:
         return await self._request(method, f"{GH_API}{path}", await self.token(), **kw)
 
 
+def gpu_state_text(state: dict) -> str:
+    """One status block for /gpu from the portal's /api/state payload."""
+    names = {c["id"]: c["name"] for c in state.get("configs") or []}
+    desired = state.get("desired")
+    phase = state.get("phase") or "unknown"
+    if not desired:
+        line = "🎛 Nothing is selected on the B60."
+    else:
+        icon = {"ready": "✅", "switching": "⏳", "failed": "⚠️"}.get(phase, "❔")
+        line = f"🎛 B60: {icon} {names.get(desired, desired)} ({phase})"
+    extra = [state.get("step"), state.get("reason"), state.get("locked")]
+    return "\n".join([line] + [f"  {e}" for e in extra if e])
+
+
+def gpu_keyboard(state: dict) -> dict:
+    """A button per catalog entry except the active one, two per row."""
+    active = state.get("desired") if state.get("phase") in ("ready", "switching") else None
+    buttons = [{"text": f"▶ {c['name']}", "callback_data": f"g:{c['id']}"}
+               for c in state.get("configs") or [] if c["id"] != active and GPU_ID_RE.match(c["id"])]
+    buttons.append({"text": "🔄 Refresh", "callback_data": "g:"})
+    return {"inline_keyboard": [buttons[i:i + 2] for i in range(0, len(buttons), 2)]}
+
+
+def gpu_needs_confirm(state: dict, target: str) -> bool:
+    """Switching away from a ready or starting Games entry kills the game: ask twice."""
+    kinds = {c["id"]: c.get("kind") for c in state.get("configs") or []}
+    desired = state.get("desired")
+    return bool(desired and desired != target and kinds.get(desired) == "Games"
+                and state.get("phase") in ("ready", "switching"))
+
+
 class Bot:
     def __init__(self) -> None:
         self.http = ClientSession(timeout=ClientTimeout(total=A2A_TIMEOUT + 30))
@@ -438,6 +479,8 @@ class Bot:
         cmds += [{"command": c["command"][1:], "description": f"{c['emoji']} Talk to the {c['name']}"} for c in CURATORS]
         if self.gh:
             cmds.append({"command": "prs", "description": "Pull requests waiting for a merge decision"})
+        if GPU_PORTAL_URL:
+            cmds.append({"command": "gpu", "description": "🎛 What runs on the B60; switch LLM, images or games"})
         cmds += [{"command": "new", "description": "Start fresh sessions (forget the conversation)"},
                  {"command": "help", "description": "What this bot can do"}]
         return cmds
@@ -460,6 +503,8 @@ class Bot:
                   f"e.g. {c['examples'][0]}" for c in CURATORS]
         if self.gh:
             lines.append("/prs lists pull requests waiting for a merge decision.")
+        if GPU_PORTAL_URL:
+            lines.append("/gpu shows what runs on the B60, with buttons to switch (LLM, ComfyUI, Wolf).")
         lines.append("/new forgets the conversation and starts fresh sessions.")
         return "\n".join(lines)
 
@@ -537,6 +582,9 @@ class Bot:
                 self.modes[chat_id] = cur["prefix"]
                 await self.handle_curator(cur, chat_id, rest.strip())
                 return
+        if command == "/gpu":
+            await self.gpu_show(chat_id)
+            return
         if command == "/prs":
             if not self.gh:
                 await self.send(chat_id, "Merge policy is not configured.")
@@ -1075,6 +1123,106 @@ class Bot:
             self.modes.pop(chat_id, None)
             await self.ask_sre(chat_id, question)
 
+    # ---------- GPU portal ----------
+
+    async def gpu_state(self) -> dict:
+        async with self.http.get(f"{GPU_PORTAL_URL}/api/state", timeout=ClientTimeout(total=20)) as r:
+            if r.status != 200:
+                raise RuntimeError(f"portal answered {r.status}")
+            return await r.json()
+
+    async def gpu_switch(self, target: str) -> tuple[int, str]:
+        async with self.http.post(f"{GPU_PORTAL_URL}/api/switch", json={"config": target},
+                                  headers={"Origin": GPU_PORTAL_URL}, timeout=ClientTimeout(total=30)) as r:
+            try:
+                body = await r.json(content_type=None)
+            except Exception:
+                body = {}
+            return r.status, str(body.get("message") or body.get("error") or "")
+
+    async def gpu_show(self, chat_id: str, message_id: int | None = None, note: str = "") -> None:
+        try:
+            state = await self.gpu_state()
+            text, markup = gpu_state_text(state), gpu_keyboard(state)
+        except Exception as e:
+            log.warning("gpu state failed: %s", type(e).__name__)
+            text, markup = "⚠️ Could not read the GPU portal.", {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "g:"}]]}
+        if note:
+            text = f"{text}\n{note}"
+        if message_id:
+            await self.tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
+        else:
+            await self.tg("sendMessage", chat_id=chat_id, text=text, reply_markup=markup)
+
+    async def handle_gpu_callback(self, cq: dict, chat_id: str, data: str) -> None:
+        """g:<id> switches (or asks first when a game would die), G:<id> is the confirmed switch, g: refreshes."""
+        cq_id = cq.get("id")
+        message_id = (cq.get("message") or {}).get("message_id")
+        confirmed, target = data[0] == "G", data[2:]
+        if not target:
+            await self.tg("answerCallbackQuery", callback_query_id=cq_id)
+            await self.gpu_show(chat_id, message_id)
+            return
+        if not GPU_ID_RE.match(target):
+            await self.tg("answerCallbackQuery", callback_query_id=cq_id, text="Bad button data.")
+            return
+        try:
+            state = await self.gpu_state()
+        except Exception as e:
+            log.warning("gpu state failed: %s", type(e).__name__)
+            await self.tg("answerCallbackQuery", callback_query_id=cq_id, text="Could not read the GPU portal.")
+            return
+        configs = {c["id"]: c for c in state.get("configs") or []}
+        if target not in configs:
+            await self.tg("answerCallbackQuery", callback_query_id=cq_id, text="Unknown entry.")
+            return
+        if not confirmed and gpu_needs_confirm(state, target):
+            await self.tg("answerCallbackQuery", callback_query_id=cq_id)
+            current = configs[state["desired"]]
+            text = (f"{gpu_state_text(state)}\n\nSwitch to {configs[target]['name']}? {current.get('stops') or ''}").strip()
+            markup = {"inline_keyboard": [[{"text": f"⚠️ Yes, stop {current['name']}", "callback_data": f"G:{target}"},
+                                           {"text": "Cancel", "callback_data": "g:"}]]}
+            await self.tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
+            return
+        await self.tg("answerCallbackQuery", callback_query_id=cq_id, text="Switching…")
+        log.info("gpu switch to %s from user %s", target, (cq.get("from") or {}).get("id"))
+        try:
+            status, message = await self.gpu_switch(target)
+        except Exception as e:
+            log.warning("gpu switch failed: %s", type(e).__name__)
+            await self.gpu_show(chat_id, message_id, note="⚠️ The switch request failed; check the state before trying again.")
+            return
+        if status >= 400:
+            await self.gpu_show(chat_id, message_id, note=f"⚠️ Portal refused ({status}): {message}")
+            return
+        if status == 200:
+            await self.gpu_show(chat_id, message_id, note=f"ℹ️ {message}")
+            return
+        asyncio.create_task(self.gpu_follow(chat_id, message_id, target))
+
+    async def gpu_follow(self, chat_id: str, message_id: int, target: str) -> None:
+        """Edit the message as the switch progresses, until ready, failed or GPU_WATCH_SECONDS."""
+        deadline = time.monotonic() + GPU_WATCH_SECONDS
+        last = None
+        while time.monotonic() < deadline:
+            await asyncio.sleep(GPU_POLL_SECONDS)
+            try:
+                state = await self.gpu_state()
+            except Exception:
+                continue
+            text = gpu_state_text(state)
+            done = state.get("desired") != target or state.get("phase") in ("ready", "failed")
+            if text != last or done:
+                last = text
+                markup = gpu_keyboard(state) if done else {"inline_keyboard": []}
+                try:
+                    await self.tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text, reply_markup=markup)
+                except Exception:
+                    pass
+            if done:
+                return
+        await self.gpu_show(chat_id, message_id, note="⏳ Still switching; /gpu shows the state later.")
+
     async def handle_callback(self, cq: dict) -> None:
         cq_id = cq.get("id")
         chat_id = str(((cq.get("message") or {}).get("chat") or {}).get("id") or "")
@@ -1082,6 +1230,9 @@ class Bot:
         data = cq.get("data") or ""
         if chat_id in ALLOWED_CHAT_IDS and data.startswith("q:"):
             await self.handle_quick_callback(cq, chat_id, data)
+            return
+        if chat_id in ALLOWED_CHAT_IDS and data[:2] in ("g:", "G:") and GPU_PORTAL_URL:
+            await self.handle_gpu_callback(cq, chat_id, data)
             return
         if chat_id in ALLOWED_CHAT_IDS and data[:2] in {f"{p}:" for p in DIGEST_BY_PREFIX}:
             await self.handle_digest_callback(DIGEST_BY_PREFIX[data[0]], cq, chat_id, data)

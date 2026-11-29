@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.4
+# syntax=docker/dockerfile:1.29
 # Jellyfin Desktop as a Wolf (Games on Whales) app, following the upstream gow app pattern
 # (apps/emby/build-fedora). Wolf starts it in the pod's Docker-in-Docker sidecar on titania-gpu.
 FROM ghcr.io/games-on-whales/base-app:fedora

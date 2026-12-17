@@ -1,4 +1,4 @@
-FROM summerwind/actions-runner:v2.338.2-ubuntu-24.04
+FROM summerwind/actions-runner:v2.339.1-ubuntu-24.04
 
 RUN sudo apt-get update && sudo apt-get install -y --no-install-recommends \
   cargo \
